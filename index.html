@@ -1,0 +1,442 @@
+<title>Julia Set Orbit</title>
+<style>
+  :root {
+    --bg: #0a0710;
+    --ui-text: #e8dfff;
+    --ui-dim: #7d6f99;
+    --focus: #f2c14e;
+    --panel: rgba(12, 8, 20, 0.72);
+    --panel-line: rgba(200, 170, 255, 0.16);
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: var(--bg);
+    overflow: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  canvas {
+    position: fixed; inset: 0;
+    display: block;
+    background: var(--bg);
+  }
+
+  #dock {
+    position: fixed;
+    left: 50%; bottom: 22px;
+    transform: translateX(-50%);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 14px;
+    background: var(--panel);
+    border: 1px solid var(--panel-line);
+    border-radius: 30px;
+    backdrop-filter: blur(6px);
+    z-index: 10;
+    font-size: 12px;
+    opacity: 0;
+    transition: opacity 0.4s ease;
+  }
+  #dock.visible { opacity: 1; }
+
+  .dock-btn {
+    width: 30px; height: 30px;
+    border-radius: 50%;
+    border: none;
+    background: transparent;
+    color: var(--ui-text);
+    display: flex; align-items: center; justify-content: center;
+    cursor: pointer;
+    transition: background 0.2s ease, color 0.2s ease;
+  }
+  .dock-btn:hover { background: rgba(242, 193, 78, 0.16); color: var(--focus); }
+  .dock-btn:focus-visible { outline: 1.5px solid var(--focus); outline-offset: 2px; }
+  .dock-btn svg { width: 14px; height: 14px; }
+  .dock-sep { width: 1px; height: 18px; background: var(--panel-line); }
+
+  .dock-slider-row {
+    display: flex; align-items: center; gap: 8px;
+    padding: 0 6px;
+  }
+  #speedSlider {
+    width: 110px;
+    accent-color: var(--focus);
+    cursor: pointer;
+  }
+  #speedLabel {
+    min-width: 40px;
+    color: var(--focus);
+    font-variant-numeric: tabular-nums;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    #dock { transition: none; }
+  }
+</style>
+
+<canvas id="glStage"></canvas>
+
+<div id="dock" class="visible">
+  <button class="dock-btn" id="btnPlayPause" aria-label="Pause">
+    <svg viewBox="0 0 24 24" fill="none"><rect x="6" y="5" width="4" height="14" fill="#e8dfff"/><rect x="14" y="5" width="4" height="14" fill="#e8dfff"/></svg>
+  </button>
+  <div class="dock-sep"></div>
+  <div class="dock-slider-row">
+    <label for="speedSlider" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);">Speed</label>
+    <input type="range" id="speedSlider" min="0.02" max="10" step="0.01" value="1">
+    <span id="speedLabel">1×</span>
+  </div>
+  <div class="dock-sep"></div>
+  <div class="dock-slider-row">
+    <label for="zoomSlider" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);">Zoom</label>
+    <input type="range" id="zoomSlider" min="0.3" max="40" step="0.01" value="1">
+    <span id="zoomLabel">1×</span>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  const glCanvas = document.getElementById('glStage');
+  const gl = glCanvas.getContext('webgl') || glCanvas.getContext('experimental-webgl');
+  let W = 0, H = 0, DPR = Math.min(window.devicePixelRatio || 1, 2);
+
+  function resize() {
+    W = window.innerWidth; H = window.innerHeight;
+    glCanvas.width = Math.floor(W * DPR);
+    glCanvas.height = Math.floor(H * DPR);
+    glCanvas.style.width = W + 'px';
+    glCanvas.style.height = H + 'px';
+    if (gl) gl.viewport(0, 0, glCanvas.width, glCanvas.height);
+  }
+  window.addEventListener('resize', resize);
+
+  // ---------------------------------------------------------------
+  // WebGL fractal renderer — escape-time Julia set computed entirely
+  // on the GPU, one fragment-shader invocation per pixel per frame,
+  // with 2x2 supersampling baked into the shader for antialiasing.
+  // ---------------------------------------------------------------
+  const GL_VERTEX_SRC = `
+    attribute vec2 aPos;
+    void main() { gl_Position = vec4(aPos, 0.0, 1.0); }
+  `;
+
+  // Scene pass: renders the fractal color to RGB, and a separate
+  // "glow" brightness (how deep inside the empty yellow interior a
+  // point is) to alpha — this alpha channel is what the blur pass
+  // below turns into a soft halo around those regions.
+  const GL_FRAGMENT_SRC = `
+    precision highp float;
+    uniform vec2 uResolution;
+    uniform float uHalfSpan;
+    uniform float uViewRadius;
+    uniform vec2 uC;
+    uniform float uIter;
+    uniform vec3 uStops[9];
+
+    vec3 rampColor(float t) {
+      t = clamp(t, 0.0, 1.0);
+      float scaled = t * 8.0;
+      int i0 = int(floor(scaled));
+      float f = scaled - floor(scaled);
+      vec3 a, b;
+      for (int i = 0; i < 9; i++) {
+        if (i == i0) a = uStops[i];
+        if (i == i0 + 1) b = uStops[i];
+      }
+      if (i0 >= 8) { a = uStops[8]; b = uStops[8]; }
+      return mix(a, b, f);
+    }
+
+    float escape(vec2 z0) {
+      vec2 z = z0;
+      float iter = 0.0;
+      for (int i = 0; i < 400; i++) {
+        if (i >= int(uIter)) break;
+        if (dot(z, z) > 4.0) break;
+        z = vec2(z.x * z.x - z.y * z.y, 2.0 * z.x * z.y) + uC;
+        iter += 1.0;
+      }
+      if (iter >= uIter - 0.5) return -1.0; // inside the set
+      float magSq = max(dot(z, z), 1.0001);
+      float nu = iter + 1.0 - log2(max(1e-6, log2(magSq) * 0.5));
+      return clamp(nu / uIter, 0.0, 1.0);
+    }
+
+    void main() {
+      vec2 fragPx = gl_FragCoord.xy;
+      fragPx.y = uResolution.y - fragPx.y;
+      vec2 center = uResolution * 0.5;
+
+      vec3 colorSum = vec3(0.0);
+      float glowSum = 0.0;
+      const int SS = 2;
+      for (int sy = 0; sy < SS; sy++) {
+        for (int sx = 0; sx < SS; sx++) {
+          vec2 offset = (vec2(float(sx), float(sy)) - 0.5) * 0.5;
+          vec2 px = fragPx + offset;
+          // rotated 90°: screen x -> imaginary axis, screen y -> real axis
+          float im = ((px.x - center.x) / uHalfSpan) * uViewRadius;
+          float re = -((px.y - center.y) / uHalfSpan) * uViewRadius;
+          float t = escape(vec2(re, im));
+          vec3 col = (t < 0.0) ? uStops[8] : rampColor(t);
+          colorSum += col;
+          // mark how "deep inside the set" this sample is — points
+          // that never escape, plus points that took a long time to
+          // escape (near-interior), read as glow sources
+          glowSum += (t < 0.0) ? 1.0 : smoothstep(0.55, 1.0, t) * 0.4;
+        }
+      }
+      vec3 finalColor = colorSum / float(SS * SS) / 255.0;
+      float glow = glowSum / float(SS * SS);
+      gl_FragColor = vec4(finalColor, glow);
+    }
+  `;
+
+  // Composite pass: blurs the scene texture's alpha (glow mask) with
+  // a wide gaussian-ish kernel and additively screens it — using the
+  // brightest palette stop as the glow tint — back over the sharp
+  // color, producing a soft bloom around the empty yellow interior.
+  const GL_COMPOSITE_SRC = `
+    precision highp float;
+    uniform sampler2D uScene;
+    uniform vec2 uTexel;
+    uniform vec3 uGlowColor;
+    varying vec2 vUv;
+
+    void main() {
+      vec4 base = texture2D(uScene, vUv);
+
+      float glow = 0.0;
+      float totalWeight = 0.0;
+      const int RADIUS = 5;
+      for (int dy = -RADIUS; dy <= RADIUS; dy++) {
+        for (int dx = -RADIUS; dx <= RADIUS; dx++) {
+          float dist = length(vec2(float(dx), float(dy)));
+          float weight = exp(-dist * dist / 18.0);
+          vec2 offset = vec2(float(dx), float(dy)) * uTexel * 3.0;
+          glow += texture2D(uScene, vUv + offset).a * weight;
+          totalWeight += weight;
+        }
+      }
+      glow /= totalWeight;
+
+      vec3 bloom = uGlowColor / 255.0 * glow * 1.3;
+      vec3 finalColor = base.rgb + bloom;
+      gl_FragColor = vec4(finalColor, 1.0);
+    }
+  `;
+
+  const GL_COMPOSITE_VERTEX_SRC = `
+    attribute vec2 aPos;
+    varying vec2 vUv;
+    void main() {
+      vUv = aPos * 0.5 + 0.5;
+      gl_Position = vec4(aPos, 0.0, 1.0);
+    }
+  `;
+
+  function compileShader(type, src) {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      console.error('Shader compile error:', gl.getShaderInfoLog(sh));
+    }
+    return sh;
+  }
+
+  function linkProgram(vsSrc, fsSrc) {
+    const vsh = compileShader(gl.VERTEX_SHADER, vsSrc);
+    const fsh = compileShader(gl.FRAGMENT_SHADER, fsSrc);
+    const prog = gl.createProgram();
+    gl.attachShader(prog, vsh);
+    gl.attachShader(prog, fsh);
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      console.error('Program link error:', gl.getProgramInfoLog(prog));
+      return null;
+    }
+    return prog;
+  }
+
+  // Purple -> yellow "magma"-style colormap. Index 8 (last) also
+  // doubles as the "inside the set" color — bright yellow, not black.
+  const FRACTAL_STOPS = [
+    8, 4, 20,
+    40, 12, 70,
+    92, 24, 120,
+    148, 42, 130,
+    199, 62, 110,
+    232, 108, 90,
+    247, 165, 80,
+    252, 210, 100,
+    250, 244, 170,
+  ];
+  const GLOW_COLOR = [255, 221, 40]; // saturated yellow, punchier than the pale interior fill
+
+  let sceneProgram = null, sceneUniforms = {};
+  let compositeProgram = null, compositeUniforms = {};
+  let quadBuffer = null;
+  let sceneFBO = null, sceneTexture = null;
+  let fboW = 0, fboH = 0;
+
+  function setupQuadAttrib(prog) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, quadBuffer);
+    const aPos = gl.getAttribLocation(prog, 'aPos');
+    gl.enableVertexAttribArray(aPos);
+    gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+  }
+
+  function initGL() {
+    if (!gl) return;
+    sceneProgram = linkProgram(GL_VERTEX_SRC, GL_FRAGMENT_SRC);
+    compositeProgram = linkProgram(GL_COMPOSITE_VERTEX_SRC, GL_COMPOSITE_SRC);
+    if (!sceneProgram || !compositeProgram) return;
+
+    const quad = new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]);
+    quadBuffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, quadBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, quad, gl.STATIC_DRAW);
+
+    sceneUniforms.uResolution = gl.getUniformLocation(sceneProgram, 'uResolution');
+    sceneUniforms.uHalfSpan = gl.getUniformLocation(sceneProgram, 'uHalfSpan');
+    sceneUniforms.uViewRadius = gl.getUniformLocation(sceneProgram, 'uViewRadius');
+    sceneUniforms.uC = gl.getUniformLocation(sceneProgram, 'uC');
+    sceneUniforms.uIter = gl.getUniformLocation(sceneProgram, 'uIter');
+    sceneUniforms.uStops = gl.getUniformLocation(sceneProgram, 'uStops');
+
+    compositeUniforms.uScene = gl.getUniformLocation(compositeProgram, 'uScene');
+    compositeUniforms.uTexel = gl.getUniformLocation(compositeProgram, 'uTexel');
+    compositeUniforms.uGlowColor = gl.getUniformLocation(compositeProgram, 'uGlowColor');
+
+    sceneTexture = gl.createTexture();
+    sceneFBO = gl.createFramebuffer();
+  }
+
+  function ensureFBO(w, h) {
+    if (fboW === w && fboH === h) return;
+    fboW = w; fboH = h;
+    gl.bindTexture(gl.TEXTURE_2D, sceneTexture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, sceneFBO);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, sceneTexture, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  }
+
+  function renderGL() {
+    if (!gl || !sceneProgram || !compositeProgram) return;
+    const w = glCanvas.width, h = glCanvas.height;
+    ensureFBO(w, h);
+
+    // --- pass 1: render the fractal (color + glow mask) into the FBO ---
+    gl.bindFramebuffer(gl.FRAMEBUFFER, sceneFBO);
+    gl.viewport(0, 0, w, h);
+    gl.useProgram(sceneProgram);
+    setupQuadAttrib(sceneProgram);
+
+    const halfSpan = Math.min(w, h) * 0.45;
+    const cRe = JULIA_R * Math.cos(juliaAngle);
+    const cIm = JULIA_R * Math.sin(juliaAngle);
+    // higher zoomLevel = smaller view radius = more magnified
+    const viewRadius = 2.0 / zoomLevel;
+    // deeper zoom needs more iterations to keep resolving detail
+    const iterCount = Math.min(400, Math.round(90 + Math.log2(zoomLevel) * 24));
+
+    gl.uniform2f(sceneUniforms.uResolution, w, h);
+    gl.uniform1f(sceneUniforms.uHalfSpan, halfSpan);
+    gl.uniform1f(sceneUniforms.uViewRadius, viewRadius);
+    gl.uniform2f(sceneUniforms.uC, cRe, cIm);
+    gl.uniform1f(sceneUniforms.uIter, iterCount);
+    gl.uniform3fv(sceneUniforms.uStops, FRACTAL_STOPS);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+    // --- pass 2: blur the glow mask and composite additively to screen ---
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, w, h);
+    gl.useProgram(compositeProgram);
+    setupQuadAttrib(compositeProgram);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, sceneTexture);
+    gl.uniform1i(compositeUniforms.uScene, 0);
+    gl.uniform2f(compositeUniforms.uTexel, 1 / w, 1 / h);
+    gl.uniform3fv(compositeUniforms.uGlowColor, GLOW_COLOR);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+  // ---------------------------------------------------------------
+  // Julia orbit: c = r·cos(a) + i·r·sin(a), r = 0.7885, a sweeping
+  // continuously. Advances at a constant rate per real second so
+  // motion never speeds up or stutters, independent of frame rate.
+  // ---------------------------------------------------------------
+  const JULIA_R = 0.7885;
+  const ANGLE_RATE = 0.11; // radians per second at 1x speed
+
+  let juliaAngle = 0;
+  let running = true;
+  let speedMult = 1;
+  let zoomLevel = 1;
+
+  let lastTime = null;
+  function frame(now) {
+    requestAnimationFrame(frame);
+    if (lastTime === null) lastTime = now;
+    // clamp dt so a dropped/backgrounded frame can't produce a
+    // visible lurch when the tab regains focus
+    const dt = Math.min(1 / 20, (now - lastTime) / 1000);
+    lastTime = now;
+    if (running) {
+      juliaAngle += ANGLE_RATE * speedMult * dt;
+    }
+    renderGL();
+  }
+
+  initGL();
+  resize();
+  requestAnimationFrame(frame);
+
+  // ---------------------------------------------------------------
+  // UI wiring
+  // ---------------------------------------------------------------
+  const btnPlayPause = document.getElementById('btnPlayPause');
+  const speedSlider = document.getElementById('speedSlider');
+  const speedLabelEl = document.getElementById('speedLabel');
+  const zoomSlider = document.getElementById('zoomSlider');
+  const zoomLabelEl = document.getElementById('zoomLabel');
+
+  function setPlayPauseIcon(isPlaying) {
+    btnPlayPause.innerHTML = isPlaying
+      ? '<svg viewBox="0 0 24 24" fill="none"><rect x="6" y="5" width="4" height="14" fill="#e8dfff"/><rect x="14" y="5" width="4" height="14" fill="#e8dfff"/></svg>'
+      : '<svg viewBox="0 0 24 24" fill="none"><path d="M6 4L20 12L6 20V4Z" fill="#e8dfff"/></svg>';
+    btnPlayPause.setAttribute('aria-label', isPlaying ? 'Pause' : 'Play');
+  }
+  btnPlayPause.addEventListener('click', () => {
+    running = !running;
+    setPlayPauseIcon(running);
+    lastTime = null;
+  });
+
+  function setSpeed(mult) {
+    speedMult = mult;
+    const digits = mult < 1 ? 2 : (mult < 10 ? 1 : 0);
+    speedLabelEl.textContent = `${mult.toFixed(digits)}×`;
+  }
+  speedSlider.addEventListener('input', () => setSpeed(parseFloat(speedSlider.value)));
+  setSpeed(parseFloat(speedSlider.value));
+
+  function setZoom(mult) {
+    zoomLevel = mult;
+    const digits = mult < 1 ? 2 : (mult < 10 ? 1 : 0);
+    zoomLabelEl.textContent = `${mult.toFixed(digits)}×`;
+  }
+  zoomSlider.addEventListener('input', () => setZoom(parseFloat(zoomSlider.value)));
+  setZoom(parseFloat(zoomSlider.value));
+})();
+</script>
