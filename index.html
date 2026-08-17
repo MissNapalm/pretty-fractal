@@ -102,7 +102,10 @@
 
   const glCanvas = document.getElementById('glStage');
   const gl = glCanvas.getContext('webgl') || glCanvas.getContext('experimental-webgl');
-  let W = 0, H = 0, DPR = Math.min(window.devicePixelRatio || 1, 2);
+  // capped lower than the usual 2x — this scene is a soft glowing
+  // fractal blurred with bloom, so extra retina sharpness buys little
+  // visible quality but costs real fragment-shader throughput
+  let W = 0, H = 0, DPR = Math.min(window.devicePixelRatio || 1, 1.5);
 
   function resize() {
     W = window.innerWidth; H = window.innerHeight;
@@ -200,30 +203,49 @@
   // a wide gaussian-ish kernel and additively screens it — using the
   // brightest palette stop as the glow tint — back over the sharp
   // color, producing a soft bloom around the empty yellow interior.
+  // 1D separable blur (used twice: once horizontal, once vertical) —
+  // an 11x11 2D kernel costs 121 samples/pixel; two 1D passes of the
+  // same radius cost only 11+11=22, a ~5.5x reduction, and each pass
+  // also runs on a quarter-resolution buffer for a further ~4x win.
+  const GL_BLUR_VERTEX_SRC = `
+    attribute vec2 aPos;
+    varying vec2 vUv;
+    void main() {
+      vUv = aPos * 0.5 + 0.5;
+      gl_Position = vec4(aPos, 0.0, 1.0);
+    }
+  `;
+
+  const GL_BLUR_SRC = `
+    precision highp float;
+    uniform sampler2D uSrc;
+    uniform vec2 uDirection; // texel offset direction, e.g. (1,0) or (0,1)
+    varying vec2 vUv;
+
+    void main() {
+      float sum = 0.0;
+      float totalWeight = 0.0;
+      const int RADIUS = 6;
+      for (int i = -RADIUS; i <= RADIUS; i++) {
+        float fi = float(i);
+        float weight = exp(-fi * fi / 14.0);
+        sum += texture2D(uSrc, vUv + uDirection * fi).a * weight;
+        totalWeight += weight;
+      }
+      gl_FragColor = vec4(0.0, 0.0, 0.0, sum / totalWeight);
+    }
+  `;
+
   const GL_COMPOSITE_SRC = `
     precision highp float;
     uniform sampler2D uScene;
-    uniform vec2 uTexel;
+    uniform sampler2D uGlow;
     uniform vec3 uGlowColor;
     varying vec2 vUv;
 
     void main() {
       vec4 base = texture2D(uScene, vUv);
-
-      float glow = 0.0;
-      float totalWeight = 0.0;
-      const int RADIUS = 5;
-      for (int dy = -RADIUS; dy <= RADIUS; dy++) {
-        for (int dx = -RADIUS; dx <= RADIUS; dx++) {
-          float dist = length(vec2(float(dx), float(dy)));
-          float weight = exp(-dist * dist / 18.0);
-          vec2 offset = vec2(float(dx), float(dy)) * uTexel * 3.0;
-          glow += texture2D(uScene, vUv + offset).a * weight;
-          totalWeight += weight;
-        }
-      }
-      glow /= totalWeight;
-
+      float glow = texture2D(uGlow, vUv).a;
       vec3 bloom = uGlowColor / 255.0 * glow * 1.3;
       vec3 finalColor = base.rgb + bloom;
       gl_FragColor = vec4(finalColor, 1.0);
@@ -279,10 +301,20 @@
   const GLOW_COLOR = [255, 221, 40]; // saturated yellow, punchier than the pale interior fill
 
   let sceneProgram = null, sceneUniforms = {};
+  let blurProgram = null, blurUniforms = {};
   let compositeProgram = null, compositeUniforms = {};
   let quadBuffer = null;
+
+  // full-res scene buffer (color + glow mask in alpha)
   let sceneFBO = null, sceneTexture = null;
-  let fboW = 0, fboH = 0;
+  let sceneW = 0, sceneH = 0;
+  // quarter-res ping-pong buffers for the separable blur — bloom
+  // doesn't need pixel-sharp precision, and blurring at 1/4 linear
+  // resolution is a further ~16x reduction in pixels touched
+  let blurFBO_A = null, blurTex_A = null;
+  let blurFBO_B = null, blurTex_B = null;
+  let blurW = 0, blurH = 0;
+  const BLUR_DOWNSAMPLE = 4;
 
   function setupQuadAttrib(prog) {
     gl.bindBuffer(gl.ARRAY_BUFFER, quadBuffer);
@@ -291,11 +323,27 @@
     gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
   }
 
+  function makeFBOTexture(w, h) {
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    const fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return { tex, fbo };
+  }
+
   function initGL() {
     if (!gl) return;
     sceneProgram = linkProgram(GL_VERTEX_SRC, GL_FRAGMENT_SRC);
+    blurProgram = linkProgram(GL_BLUR_VERTEX_SRC, GL_BLUR_SRC);
     compositeProgram = linkProgram(GL_COMPOSITE_VERTEX_SRC, GL_COMPOSITE_SRC);
-    if (!sceneProgram || !compositeProgram) return;
+    if (!sceneProgram || !blurProgram || !compositeProgram) return;
 
     const quad = new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]);
     quadBuffer = gl.createBuffer();
@@ -309,34 +357,37 @@
     sceneUniforms.uIter = gl.getUniformLocation(sceneProgram, 'uIter');
     sceneUniforms.uStops = gl.getUniformLocation(sceneProgram, 'uStops');
 
-    compositeUniforms.uScene = gl.getUniformLocation(compositeProgram, 'uScene');
-    compositeUniforms.uTexel = gl.getUniformLocation(compositeProgram, 'uTexel');
-    compositeUniforms.uGlowColor = gl.getUniformLocation(compositeProgram, 'uGlowColor');
+    blurUniforms.uSrc = gl.getUniformLocation(blurProgram, 'uSrc');
+    blurUniforms.uDirection = gl.getUniformLocation(blurProgram, 'uDirection');
 
-    sceneTexture = gl.createTexture();
-    sceneFBO = gl.createFramebuffer();
+    compositeUniforms.uScene = gl.getUniformLocation(compositeProgram, 'uScene');
+    compositeUniforms.uGlow = gl.getUniformLocation(compositeProgram, 'uGlow');
+    compositeUniforms.uGlowColor = gl.getUniformLocation(compositeProgram, 'uGlowColor');
   }
 
-  function ensureFBO(w, h) {
-    if (fboW === w && fboH === h) return;
-    fboW = w; fboH = h;
-    gl.bindTexture(gl.TEXTURE_2D, sceneTexture);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, sceneFBO);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, sceneTexture, 0);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  function ensureFBOs(w, h) {
+    if (sceneW !== w || sceneH !== h) {
+      sceneW = w; sceneH = h;
+      const s = makeFBOTexture(w, h);
+      sceneTexture = s.tex; sceneFBO = s.fbo;
+    }
+    const bw = Math.max(2, Math.floor(w / BLUR_DOWNSAMPLE));
+    const bh = Math.max(2, Math.floor(h / BLUR_DOWNSAMPLE));
+    if (blurW !== bw || blurH !== bh) {
+      blurW = bw; blurH = bh;
+      const a = makeFBOTexture(bw, bh);
+      blurTex_A = a.tex; blurFBO_A = a.fbo;
+      const b = makeFBOTexture(bw, bh);
+      blurTex_B = b.tex; blurFBO_B = b.fbo;
+    }
   }
 
   function renderGL() {
-    if (!gl || !sceneProgram || !compositeProgram) return;
+    if (!gl || !sceneProgram || !blurProgram || !compositeProgram) return;
     const w = glCanvas.width, h = glCanvas.height;
-    ensureFBO(w, h);
+    ensureFBOs(w, h);
 
-    // --- pass 1: render the fractal (color + glow mask) into the FBO ---
+    // --- pass 1: render the fractal (color + glow mask) at full res ---
     gl.bindFramebuffer(gl.FRAMEBUFFER, sceneFBO);
     gl.viewport(0, 0, w, h);
     gl.useProgram(sceneProgram);
@@ -358,15 +409,35 @@
     gl.uniform3fv(sceneUniforms.uStops, FRACTAL_STOPS);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
-    // --- pass 2: blur the glow mask and composite additively to screen ---
+    // --- pass 2: horizontal blur of the glow mask, downsampled 4x ---
+    gl.bindFramebuffer(gl.FRAMEBUFFER, blurFBO_A);
+    gl.viewport(0, 0, blurW, blurH);
+    gl.useProgram(blurProgram);
+    setupQuadAttrib(blurProgram);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, sceneTexture);
+    gl.uniform1i(blurUniforms.uSrc, 0);
+    gl.uniform2f(blurUniforms.uDirection, 1 / blurW, 0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+    // --- pass 3: vertical blur, still downsampled ---
+    gl.bindFramebuffer(gl.FRAMEBUFFER, blurFBO_B);
+    gl.viewport(0, 0, blurW, blurH);
+    gl.bindTexture(gl.TEXTURE_2D, blurTex_A);
+    gl.uniform2f(blurUniforms.uDirection, 0, 1 / blurH);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+    // --- pass 4: composite sharp scene + blurred glow to screen ---
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, w, h);
     gl.useProgram(compositeProgram);
     setupQuadAttrib(compositeProgram);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, sceneTexture);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, blurTex_B);
     gl.uniform1i(compositeUniforms.uScene, 0);
-    gl.uniform2f(compositeUniforms.uTexel, 1 / w, 1 / h);
+    gl.uniform1i(compositeUniforms.uGlow, 1);
     gl.uniform3fv(compositeUniforms.uGlowColor, GLOW_COLOR);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
